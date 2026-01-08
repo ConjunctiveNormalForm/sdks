@@ -1,0 +1,120 @@
+name: Release Compat Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: 'Packages to release (comma-separated, or "all")'
+        required: true
+        default: 'all'
+        type: string
+      version_bump:
+        description: 'Version bump type'
+        required: true
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      dry_run:
+        description: 'Run in dry-run mode (no actual publish)'
+        required: false
+        default: 'false'
+        type: boolean
+
+jobs:
+  release-compat:
+    name: Release Compat Package - ${{ matrix.package }}
+    environment:
+      name: production
+    runs-on:
+      group: npm-deploy
+    permissions:
+      contents: write
+      id-token: write
+    strategy:
+      matrix:
+        package:
+          - sdk-core
+          - v2-sdk
+          - v3-sdk
+          - v4-sdk
+          - router-sdk
+          - universal-router-sdk
+          - permit2-sdk
+          - uniswapx-sdk
+          - smart-wallet-sdk
+          - flashtestations-sdk
+          - tamperproof-transactions
+    steps:
+      - name: Check if package should be released
+        id: check
+        run: |
+          PACKAGES="${{ github.event.inputs.packages }}"
+          CURRENT="${{ matrix.package }}"
+          if [[ "$PACKAGES" == "all" ]] || [[ "$PACKAGES" == *"$CURRENT"* ]]; then
+            echo "should_release=true" >> $GITHUB_OUTPUT
+          else
+            echo "should_release=false" >> $GITHUB_OUTPUT
+          fi
+
+      - uses: bullfrogsec/bullfrog@dcde5841b19b7ef693224207a7fdec67fce604db # v0.8.3
+        if: steps.check.outputs.should_release == 'true'
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        if: steps.check.outputs.should_release == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        if: steps.check.outputs.should_release == 'true'
+        uses: actions/setup-node@v4
+        with:
+          cache: yarn
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Install dependencies
+        if: steps.check.outputs.should_release == 'true'
+        run: yarn --immutable
+
+      - name: Bump version
+        if: steps.check.outputs.should_release == 'true'
+        working-directory: sdks/compat/${{ matrix.package }}
+        run: npm version ${{ github.event.inputs.version_bump }} --no-git-tag-version
+
+      - name: Build main SDK (dependency)
+        if: steps.check.outputs.should_release == 'true'
+        run: yarn workspace @uniswap/sdk build
+
+      - name: Build compat package
+        if: steps.check.outputs.should_release == 'true'
+        working-directory: sdks/compat/${{ matrix.package }}
+        run: yarn build
+
+      - name: Publish (Dry Run)
+        if: ${{ steps.check.outputs.should_release == 'true' && github.event.inputs.dry_run == 'true' }}
+        working-directory: sdks/compat/${{ matrix.package }}
+        run: npm publish --provenance --access public --dry-run
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish
+        if: ${{ steps.check.outputs.should_release == 'true' && github.event.inputs.dry_run != 'true' }}
+        working-directory: sdks/compat/${{ matrix.package }}
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Commit version bump
+        if: ${{ steps.check.outputs.should_release == 'true' && github.event.inputs.dry_run != 'true' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add sdks/compat/${{ matrix.package }}/package.json
+          git commit -m "chore(${{ matrix.package }}): bump version" || echo "No changes to commit"
+          git push || echo "Nothing to push"

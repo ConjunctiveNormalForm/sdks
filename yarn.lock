@@ -2456,6 +2456,16 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@uniswap/flashtestations-sdk@workspace:sdks/compat/flashtestations-sdk":
+  version: 0.0.0-use.local
+  resolution: "@uniswap/flashtestations-sdk@workspace:sdks/compat/flashtestations-sdk"
+  dependencies:
+    "@uniswap/sdk": "workspace:*"
+    tsup: ^8.0.0
+    typescript: ^5.3.0
+  languageName: unknown
+  linkType: soft
+
 "@uniswap/lib@npm:^4.0.1-alpha":
   version: 4.0.1-alpha
   resolution: "@uniswap/lib@npm:4.0.1-alpha"
@@ -2557,6 +2567,16 @@ __metadata:
   checksum: cf2e94464077d02af0041ef0971a0b54194970b57bd04bcf114f898724604750fe09fcd12ccc50309e3bb22ea9a513405f226b9ea236e5b53edb252e5cedef8b
   languageName: node
   linkType: hard
+
+"@uniswap/tamperproof-transactions@workspace:sdks/compat/tamperproof-transactions":
+  version: 0.0.0-use.local
+  resolution: "@uniswap/tamperproof-transactions@workspace:sdks/compat/tamperproof-transactions"
+  dependencies:
+    "@uniswap/sdk": "workspace:*"
+    tsup: ^8.0.0
+    typescript: ^5.3.0
+  languageName: unknown
+  linkType: soft
 
 "@uniswap/uniswapx-sdk@workspace:sdks/compat/uniswapx-sdk":
   version: 0.0.0-use.local
