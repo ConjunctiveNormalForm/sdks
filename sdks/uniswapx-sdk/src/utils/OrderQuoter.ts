@@ -533,9 +533,36 @@ export interface ResolvedV4Order {
 /**
  * V4 order quote result
  */
+export type V4RpcCallTrace = {
+  method: string;
+  params: unknown[];
+  result?: unknown;
+  error?: {
+    message?: string;
+    code?: unknown;
+    data?: unknown;
+    body?: unknown;
+    error?: unknown;
+  };
+};
+
 export interface V4OrderQuote {
   validation: OrderValidation;
   quote: ResolvedV4Order | undefined;
+  /**
+   * Debug info when `validation !== OK`.
+   * This is the raw revert data returned by multicall (hex string, usually starting with `0x`).
+   */
+  validationErrorData?: string;
+  /**
+   * Best-effort decoded error text (e.g. `Error(string)` / `Panic(uint256)` / custom error selector).
+   */
+  validationErrorText?: string;
+  /**
+   * Optional debug trace of the underlying `eth_call` performed by the quoter (URL, payload params, and raw RPC result/error).
+   * Present only when `validation !== OK`.
+   */
+  rpcCalls?: V4RpcCallTrace[];
 }
 
 /**
@@ -544,6 +571,78 @@ export interface V4OrderQuote {
 export interface SignedV4Order {
   order: UniswapXOrder;
   signature: string;
+}
+
+const V4_PANIC_ERROR = "0x4e487b71";
+
+function decodeV4RevertData(returnData: string): { raw: string; text?: string } {
+  const raw = returnData;
+  if (!raw || raw === "0x" || raw === "0x0") {
+    return { raw, text: "Empty revert data" };
+  }
+
+  try {
+    // Error(string)
+    if (raw.startsWith(BASIC_ERROR)) {
+      const decoded = new ethers.utils.AbiCoder().decode(
+        ["string"],
+        "0x" + raw.slice(10)
+      )[0] as string;
+      return { raw, text: decoded };
+    }
+
+    // Panic(uint256)
+    if (raw.startsWith(V4_PANIC_ERROR)) {
+      const code = new ethers.utils.AbiCoder().decode(
+        ["uint256"],
+        "0x" + raw.slice(10)
+      )[0] as ethers.BigNumber;
+      return { raw, text: `Panic(${code.toHexString()})` };
+    }
+
+    // Custom errors: first 4 bytes are selector
+    if (raw.startsWith("0x") && raw.length >= 10) {
+      return { raw, text: `CustomError(${raw.slice(0, 10)})` };
+    }
+  } catch {
+    // best-effort decoding only
+  }
+
+  return { raw };
+}
+
+function withRpcCapture(
+  provider: StaticJsonRpcProvider,
+  traces: V4RpcCallTrace[]
+): StaticJsonRpcProvider {
+  // Create a shallow wrapper so we don't mutate the caller's provider instance.
+  const wrapped = Object.create(provider) as StaticJsonRpcProvider;
+  wrapped.send = (async (method: string, params: Array<unknown>) => {
+    // The quoter call we care about is the multicall eth_call.
+    const shouldTrace = method === "eth_call";
+    const trace: V4RpcCallTrace | undefined = shouldTrace
+      ? { method, params }
+      : undefined;
+    if (trace) traces.push(trace);
+
+    try {
+      const result = await provider.send(method, params as any[]);
+      if (trace) trace.result = result;
+      return result;
+    } catch (e: any) {
+      if (trace) {
+        trace.error = {
+          message: e?.message,
+          code: e?.code,
+          data: e?.data,
+          body: e?.body ?? e?.error?.body,
+          error: e?.error,
+        };
+      }
+      throw e;
+    }
+  }) as any;
+  return wrapped;
 }
 
 /**
@@ -560,7 +659,7 @@ export class V4OrderQuoter implements OrderQuoter<SignedV4Order, V4OrderQuote> {
     if (orderQuoterAddress) {
       this.quoter = OrderQuoterV4__factory.connect(
         orderQuoterAddress,
-        provider
+        this.provider
       );
     } else if (UNISWAPX_V4_ORDER_QUOTER_MAPPING[chainId]) {
       this.quoter = OrderQuoterV4__factory.connect(
@@ -577,8 +676,17 @@ export class V4OrderQuoter implements OrderQuoter<SignedV4Order, V4OrderQuote> {
   }
 
   async quoteBatch(orders: SignedV4Order[]): Promise<V4OrderQuote[]> {
-    const results = await this.getMulticallResults("quote", orders);
+    const rpcCalls: V4RpcCallTrace[] = [];
+    const providerForQuote = withRpcCapture(this.provider, rpcCalls);
+    const results = await this.getMulticallResults(
+      providerForQuote,
+      "quote",
+      orders
+    );
     const validations = await this.getValidations(orders, results);
+    const validationErrors = results.map((r) =>
+      r.success ? undefined : decodeV4RevertData(r.returnData)
+    );
 
     const quotes: (ResolvedV4Order | undefined)[] = results.map(
       ({ success, returnData }) => {
@@ -612,6 +720,9 @@ export class V4OrderQuoter implements OrderQuoter<SignedV4Order, V4OrderQuote> {
       return {
         validation,
         quote: quotes[i],
+        validationErrorData: validationErrors[i]?.raw,
+        validationErrorText: validationErrors[i]?.text,
+        rpcCalls: validation === OrderValidation.OK ? undefined : rpcCalls,
       };
     });
   }
@@ -658,6 +769,7 @@ export class V4OrderQuoter implements OrderQuoter<SignedV4Order, V4OrderQuote> {
   /// Get the results of a multicall for a given function
   /// V4 quote requires (reactor, order, sig) instead of (order, sig)
   private async getMulticallResults(
+    provider: StaticJsonRpcProvider,
     functionName: string,
     orders: SignedV4Order[]
   ): Promise<MulticallResult[]> {
@@ -669,7 +781,7 @@ export class V4OrderQuoter implements OrderQuoter<SignedV4Order, V4OrderQuote> {
     ordersWithBlockOverrides.map((order) => {
       promises.push(
         multicallSameContractManyFunctions(
-          this.provider,
+          provider,
           {
             address: this.quoter.address,
             contractInterface: this.quoter.interface,
@@ -702,7 +814,7 @@ export class V4OrderQuoter implements OrderQuoter<SignedV4Order, V4OrderQuote> {
 
     if (calls.length > 0) {
       promises.push(
-        multicallSameContractManyFunctions(this.provider, {
+        multicallSameContractManyFunctions(provider, {
           address: this.quoter.address,
           contractInterface: this.quoter.interface,
           functionName: functionName,
